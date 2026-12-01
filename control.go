@@ -132,9 +132,18 @@ func controlStatus() {
 		fmt.Printf("no status marker yet (service=%s)\n", strings.TrimSpace(string(active)))
 		return
 	}
-	fmt.Print(string(data))
+	fields := map[string]string{}
+	for _, line := range strings.Split(string(data), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			fields[k] = v
+		}
+	}
+	fmt.Printf("progress: %s / %s (%s%%) — %s\n",
+		fields["done"], fields["total"], fields["pct"], fields["state"])
+	fmt.Printf("workers=%s avg=%sms load=%s phase=%s shells=%s\n",
+		fields["workers"], fields["avg_ms"], fields["load"], fields["phase"], fields["shells"])
 	active, _ := exec.Command("systemctl", "is-active", "wp-bruter.service").Output()
-	fmt.Printf("service=%s\n", strings.TrimSpace(string(active)))
+	fmt.Printf("service=%s updated=%s\n", strings.TrimSpace(string(active)), fields["updated"])
 	_ = sites
 }
 

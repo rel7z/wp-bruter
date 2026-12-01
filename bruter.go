@@ -994,6 +994,13 @@ func establishInstall(self, sites string) error {
 	if err := os.WriteFile(servicePath, []byte(fmt.Sprintf(serviceFile, installDir)), 0o644); err != nil {
 		return fmt.Errorf("write unit: %w", err)
 	}
+	// Bare `wp-bruter status|stop|start` from any directory.
+	const link = "/usr/local/bin/wp-bruter"
+	if real, err := os.Readlink(link); err != nil || real != dst {
+		_ = os.Remove(link)
+		_ = os.MkdirAll(filepath.Dir(link), 0o755)
+		_ = os.Symlink(dst, link)
+	}
 	fmt.Printf("✓ %s\n", servicePath)
 	return nil
 }
