@@ -272,6 +272,15 @@ A verified login plants a PHP shell automatically (theme editor, then plugin
 upload as fallback) and appends the working URL to `shells.txt` only after the
 shell answers a marker. `-p2s=false` disables it; `p2s` backfills a creds file.
 
+## HTTPS only and latency control
+
+Every list entry is normalized to `https://` before anything else; a host that
+does not answer on https is dropped at pre-flight, there is no http fallback.
+Workers are trimmed when the average response time exceeds 2.5 s (10%) or 4 s
+(20%), and when the 1-minute load is above 1.5× the CPU count. `status.txt`
+carries monotonic `requests`/`attempts`/`errors`, `avg_ms` and `load` for
+rate calculations.
+
 ## Known noise
 
 - Custom login plugins (WPS Hide Login and friends) redirect a *failed* login to

@@ -171,9 +171,9 @@ func mustRead(t *testing.T, path string) []byte {
 	return b
 }
 
-// TestQuickCheckSchemeFallback points an https:// URL at a plain-HTTP server:
-// the TLS handshake fails, so only the http:// fallback can succeed.
-func TestQuickCheckSchemeFallback(t *testing.T) {
+// https is the only scheme now: a plain-HTTP server is dropped at pre-flight,
+// without a fallback probe.
+func TestQuickCheckHTTPSOnly(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `<html><form method="post" action="/wp-login.php">
 <input name="log"><input name="pwd"></form></html>`)
@@ -182,12 +182,17 @@ func TestQuickCheckSchemeFallback(t *testing.T) {
 	withTimeout(t, 3)
 
 	busted := "https://" + strings.TrimPrefix(srv.URL, "http://")
-	got, reason, _ := quickCheckRetry(busted)
-	if reason != "" {
-		t.Fatalf("expected scheme fallback to succeed, got skip reason %q", reason)
+	if _, reason, _ := quickCheckRetry(busted); reason != "network_error" {
+		t.Fatalf("plain http server under https must be dropped, got %q", reason)
 	}
-	if want := "http://" + strings.TrimPrefix(srv.URL, "http://"); got != want {
-		t.Errorf("fallback URL = %q, want %q", got, want)
+}
+
+// Every list entry is forced to https, whatever scheme or none it carried.
+func TestNormalizeSiteForcesHTTPS(t *testing.T) {
+	for _, in := range []string{"http://example.com/", "https://example.com", "example.com/"} {
+		if got := normalizeSite(in); got != "https://example.com" {
+			t.Errorf("normalizeSite(%q) = %q", in, got)
+		}
 	}
 }
 
