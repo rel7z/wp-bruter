@@ -309,6 +309,8 @@ type Stats struct {
 	latencyN   atomic.Int64
 	winSum     atomic.Int64
 	winN       atomic.Int64
+	statusSum  atomic.Int64
+	statusN    atomic.Int64
 }
 
 var (
@@ -1642,6 +1644,8 @@ func tryLogin(j *SiteJob, user, pass string) (loginOutcome, string) {
 	stats.latencyN.Add(1)
 	stats.winSum.Add(ms)
 	stats.winN.Add(1)
+	stats.statusSum.Add(ms)
+	stats.statusN.Add(1)
 
 	// Full request line: method, absolute URL, identity headers and the exact
 	// form body, followed by the response. Enough to replay any single attempt.
@@ -1966,8 +1970,8 @@ func adjuster() {
 
 // Latency thresholds in ms for the adaptive worker guard.
 const (
-	latencyHighMS = 2500 // trim 10%
-	latencyMaxMS  = 4000 // trim 20%
+	latencyHighMS = 3000 // trim 10%
+	latencyMaxMS  = 4500 // trim 20%
 )
 
 func adjustTarget() {
@@ -2374,10 +2378,9 @@ func writeStatusSnapshot(sitesPath, progressPath, state string) {
 	}
 	var b strings.Builder
 	reqs, atts, ers := stats.requests.Load(), stats.attempts.Load(), stats.errors.Load()
-	samples := stats.latencyN.Load()
 	avg := int64(0)
-	if samples > 0 {
-		avg = stats.latencySum.Load() / samples
+	if n := stats.statusN.Swap(0); n > 0 {
+		avg = stats.statusSum.Swap(0) / n
 	}
 	fmt.Fprintf(&b, "state=%s\ndone=%d\ntotal=%d\nremaining=%d\npct=%.1f\nphase=%d\nworkers=%d\nshells=%d\nrequests=%d\nattempts=%d\nerrors=%d\navg_ms=%d\nload=%.2f\npid=%d\nupdated=%s\n",
 		state, done, total, max(total-done, 0), pct, *maxAttempts, targetWorkers.Load(), shells, reqs, atts, ers, avg, loadAverage1(), os.Getpid(), time.Now().Format(time.RFC3339))
@@ -2598,7 +2601,7 @@ var dnsLookupCache sync.Map
 
 // dialTimeout caps the connect phase. Dead harvested hosts burn the full
 // request timeout on SYN; 3 s frees the worker for a live target instead.
-const dialTimeout = 3 * time.Second
+const dialTimeout = 2 * time.Second
 
 func cachedDial(addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
@@ -2626,7 +2629,7 @@ func cachedDial(addr string) (net.Conn, error) {
 	for i, ip := range ips {
 		timeout := dialTimeout
 		if i > 0 {
-			timeout = 2 * time.Second
+			timeout = 1500 * time.Millisecond
 		}
 		conn, dialErr := fasthttp.DialTimeout(ip+":"+port, timeout)
 		if dialErr == nil {
