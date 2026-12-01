@@ -20,7 +20,7 @@ import (
 
 func isControlCommand(name string) bool {
 	switch strings.ToLower(name) {
-	case "start", "stop", "restart", "status":
+	case "start", "stop", "restart", "status", "p2s":
 		return true
 	}
 	return false
@@ -37,6 +37,8 @@ func runControl(cmd string) {
 		controlStart()
 	case "status":
 		controlStatus()
+	case "p2s":
+		runP2S()
 	}
 }
 

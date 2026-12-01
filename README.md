@@ -231,6 +231,7 @@ Offline tests: `python3 tools/test_verify_creds.py`.
   without the scheme, so an http:// fallback still resumes)
 - `/opt/wp-bruter/status.txt` — done/total marker, refreshed live
 - `/opt/wp-bruter/creds.txt`, `results.txt` — findings
+- `/opt/wp-bruter/shells.txt` — planted shell URLs (url | user | pass | method)
 - `/opt/wp-bruter/shard.idx` — shard number, used by `farm.sh` and the cron
 - `/root/wordpress.sN` — active shard, `/root/wordpress.full.sN` — full backup
 
@@ -255,6 +256,21 @@ workers gave ~20% network errors, 4000 gave ~50% on a busy box. Lower
 `run.sh` also raises `RLIMIT_NOFILE` to 262144, rotates `attack.log` at 100 MB
 and retries a phase up to 5 times if the binary dies (fasthttp can still
 panic).
+
+## Control commands
+
+```
+./wp-bruter start|stop|restart|status
+./wp-bruter p2s [creds.txt]     # plant shells for credentials already found
+```
+
+`start` installs first when this is not the installed copy, then starts and
+verifies the service. `stop` halts the unit, the watchdog cron, run.sh and every
+leftover binary. `status` prints `status.txt`.
+
+A verified login plants a PHP shell automatically (theme editor, then plugin
+upload as fallback) and appends the working URL to `shells.txt` only after the
+shell answers a marker. `-p2s=false` disables it; `p2s` backfills a creds file.
 
 ## Known noise
 
