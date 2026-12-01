@@ -24,7 +24,8 @@ for WORKER in "${WORKERS[@]}"; do
         echo '📊 SUMMARY:'
         echo ''
         echo -n '  progress: '; wc -l < /opt/wp-bruter/progress.txt 2>/dev/null
-        echo -n "  shard:    "; cat /root/wordpress.s* 2>/dev/null | wc -l
+        echo -n '  marker:   '; awk -F= '$1=="state"{s=$2} $1=="done"{d=$2} $1=="total"{t=$2} $1=="pct"{p=$2} $1=="phase"{ph=$2} $1=="workers"{w=$2} END{printf "%s %s/%s (%s%%) phase=%s workers=%s\n", s, d, t, p, ph, w}' /opt/wp-bruter/status.txt 2>/dev/null || echo '-'
+        echo -n '  shard:    '; cat /root/wordpress.s* 2>/dev/null | wc -l
         echo -n '  creds:    '; wc -l < /opt/wp-bruter/creds.txt 2>/dev/null
         echo -n '  results:  '; wc -l < /opt/wp-bruter/results.txt 2>/dev/null
         echo ''
@@ -36,6 +37,7 @@ for WORKER in "${WORKERS[@]}"; do
         echo ''
         echo '⚠️  Common issues (whole log):'
         echo -n '  BLOCKED: '; grep -c '\] BLOCKED |' /opt/wp-bruter/debug.log 2>/dev/null
+        echo -n '  ATTEMPT: '; grep -c '\] HTTP |' /opt/wp-bruter/debug.log 2>/dev/null
         echo -n '  WAF:     '; grep -c '\] WAF |' /opt/wp-bruter/debug.log 2>/dev/null
         echo -n '  NET_ERR: '; grep -c '\] NET_ERR |' /opt/wp-bruter/debug.log 2>/dev/null
         echo -n '  dropped: '; grep -c "\[DIAG\] dropped" /opt/wp-bruter/debug.log 2>/dev/null

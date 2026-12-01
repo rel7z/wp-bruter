@@ -125,17 +125,23 @@ func TestCheckpointRoundTrip(t *testing.T) {
 	}
 
 	got := loadProgress(path)
-	if got["https://a.example"].status != "verified_success" {
-		t.Errorf("status not preserved: %q", got["https://a.example"].status)
+	a, b, c, legacy := progressKey("https://a.example"), progressKey("https://b.example"), progressKey("https://c.example"), progressKey("https://legacy.example")
+	if got[a].status != "verified_success" {
+		t.Errorf("status not preserved: %q", got[a].status)
 	}
-	if got["https://b.example"].offset != 150 {
-		t.Errorf("offset not preserved: %d", got["https://b.example"].offset)
+	if got[b].offset != 150 {
+		t.Errorf("offset not preserved: %d", got[b].offset)
 	}
-	if got["https://c.example"].status != "done" {
-		t.Errorf("empty status should fold to done, got %q", got["https://c.example"].status)
+	if got[c].status != "done" {
+		t.Errorf("empty status should fold to done, got %q", got[c].status)
 	}
-	if got["https://legacy.example"].status != "done" {
-		t.Errorf("legacy row should count as done, got %q", got["https://legacy.example"].status)
+	if got[legacy].status != "done" {
+		t.Errorf("legacy row should count as done, got %q", got[legacy].status)
+	}
+	// A row recorded over the http:// fallback must still match the https://
+	// list entry, otherwise resume reprocesses every site on every phase.
+	if _, ok := got[progressKey("http://a.example")]; !ok {
+		t.Error("scheme must not take part in the resume key")
 	}
 
 	cases := map[string]bool{
@@ -434,5 +440,43 @@ func TestAdminMarkersRejectLoginPage(t *testing.T) {
 	}
 	if hasPasswordField(admin) {
 		t.Fatal("admin page has no pwd field")
+	}
+}
+
+// The marker must count unique list entries, match across schemes, and treat a
+// retried (network) row as not done.
+func TestStatusSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	sites := filepath.Join(dir, "sites.txt")
+	progress := filepath.Join(dir, "progress.txt")
+	if err := os.WriteFile(sites, []byte("https://a.example/\nhttps://b.example\nhttps://c.example\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(progress, []byte(
+		"http://a.example\tverified_success\nhttps://b.example\tnot_wordpress\nhttp://c.example\tnetwork_error\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldStatus := *statusFile
+	*statusFile = ""
+	defer func() { *statusFile = oldStatus }()
+
+	writeStatusSnapshot(sites, progress, "running")
+	data, err := os.ReadFile(filepath.Join(dir, "status.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"state=running", "done=2", "total=3", "remaining=1"} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("status missing %q:\n%s", want, data)
+		}
+	}
+}
+
+// Control commands run from an arbitrary cwd; without flags they must target
+// the installed ledger, not ./progress.txt beside SSH's landing directory.
+func TestControlPathsDefaultToInstall(t *testing.T) {
+	sites, progress := controlPaths()
+	if sites != installDir+"/wordpress.txt" || progress != installDir+"/progress.txt" {
+		t.Fatalf("controlPaths = %q, %q", sites, progress)
 	}
 }

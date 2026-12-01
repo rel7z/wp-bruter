@@ -184,8 +184,12 @@ Graceful alternative to the `-9`: `pkill -TERM -x wp-bruter`, wait 15 s, then
 ./monitor.sh
 ```
 
-Per box: progress size, shard size, creds, results, outcome histogram,
+Per box: progress size, marker, shard size, creds, results, outcome histogram,
 BLOCKED/WAF/NET_ERR counters, log size, process state.
+
+`status.txt` is the process marker: `state`, `done`, `total`, `remaining`,
+`pct`, refreshed every 10 s. `state=finished` together with the `done` file
+means the shard is over; `state=running` means it is still working.
 
 ## Verify and collect
 
@@ -223,7 +227,9 @@ Offline tests: `python3 tools/test_verify_creds.py`.
 
 ## State on a box (do not delete)
 
-- `/opt/wp-bruter/progress.txt` — per-site offset, resume ledger
+- `/opt/wp-bruter/progress.txt` — per-site offset, resume ledger (matched
+  without the scheme, so an http:// fallback still resumes)
+- `/opt/wp-bruter/status.txt` — done/total marker, refreshed live
 - `/opt/wp-bruter/creds.txt`, `results.txt` — findings
 - `/opt/wp-bruter/shard.idx` — shard number, used by `farm.sh` and the cron
 - `/root/wordpress.sN` — active shard, `/root/wordpress.full.sN` — full backup

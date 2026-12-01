@@ -127,6 +127,7 @@ func runSupervised() {
 	}
 
 	logPrintf("list: %s\n", sites)
+	removeDone()
 
 	if installAsService(self, sites) {
 		return
@@ -175,6 +176,10 @@ func runSupervised() {
 			break
 		}
 		time.Sleep(20 * time.Second)
+	}
+	writeStatusSnapshot(sites, *progressFile, "finished")
+	if err := os.WriteFile(filepath.Join(filepath.Dir(*progressFile), "done"), []byte(time.Now().Format(time.RFC3339)+"\n"), 0o644); err != nil {
+		logPrintf("cannot write done marker: %v\n", err)
 	}
 	logPrintf("finished. creds: %s\n", filepath.Join(filepath.Dir(self), "creds.txt"))
 }

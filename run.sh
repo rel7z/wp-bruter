@@ -16,7 +16,7 @@ ulimit -n 262144 2>/dev/null || ulimit -n 65535 2>/dev/null
 # The phase list is walked SWEEPS times (default 1) and the shard is then done.
 # progress.txt keeps finished sites out of the work: they only come back if a
 # retryable status parked them.
-rm -f done
+rm -f done status.txt
 for _sweep in $(seq 1 "${SWEEPS:-1}"); do
 for LIM in ${PHASES:-150 500 0}; do
     # Keep the logs from filling the disk across long multi-phase runs.
@@ -53,5 +53,6 @@ for LIM in ${PHASES:-150 500 0}; do
 done
 sleep "${SWEEP_PAUSE:-30}"
 done
+./wp-bruter -status-only -sites "/root/wordpress.s$IDX" -progress progress.txt -no-install
 touch done
 echo "shard $IDX finished all phases"

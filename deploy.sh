@@ -122,7 +122,7 @@ for WORKER in "${WORKERS[@]}"; do
             sleep 1
             mkdir -p /opt/wp-bruter
             echo '' > /opt/wp-bruter/debug.log
-            rm -f /opt/wp-bruter/done
+            rm -f /opt/wp-bruter/done /opt/wp-bruter/status.txt
             cd /opt/wp-bruter
             chmod +x run.sh
             PHASES=\"$PHASES\" \
