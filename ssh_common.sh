@@ -13,7 +13,9 @@ SSH_PORT="${SSH_PORT:-22}"
 WORKER_PASS="${WORKER_PASS:-fahrel}"
 SSH_KEY="${SSH_KEY:-}"
 # CNC supplies one key for the whole fleet; use it unless told otherwise.
-if [ -z "$SSH_KEY" ] && [ -r "$HOME/Library/Application Support/CNC Manager/ssh/id_ed25519" ]; then
+if [ -z "$SSH_KEY" ] && [ -r "$HOME/.ssh/cnc-deploy-263e76069cfd" ]; then
+    SSH_KEY="$HOME/.ssh/cnc-deploy-263e76069cfd"
+elif [ -z "$SSH_KEY" ] && [ -r "$HOME/Library/Application Support/CNC Manager/ssh/id_ed25519" ]; then
     SSH_KEY="$HOME/Library/Application Support/CNC Manager/ssh/id_ed25519"
 elif [ -z "$SSH_KEY" ] && [ -r "$HOME/.ssh/wp_fleet" ]; then
     SSH_KEY="$HOME/.ssh/wp_fleet"

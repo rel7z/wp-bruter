@@ -107,9 +107,48 @@ func underSystemd() bool {
 	return os.Getenv("INVOCATION_ID") != "" || os.Getenv(superviseEnv) != ""
 }
 
+// runLock pins one supervisor at a time. flock dies with the process, so a
+// stale lock file can never block a later run.
+var runLock *os.File
+
+func acquireRunLock() (holder string, ok bool) {
+	path := filepath.Join(appDir(), "run.lock")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return "", true
+	}
+	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		data, _ := os.ReadFile(path)
+		f.Close()
+		return strings.TrimSpace(string(data)), false
+	}
+	runLock = f
+	_ = f.Truncate(0)
+	_, _ = f.WriteAt([]byte(strconv.Itoa(os.Getpid())), 0)
+	return strconv.Itoa(os.Getpid()), true
+}
+
+func serviceActive() bool {
+	out, err := exec.Command("systemctl", "is-active", "wp-bruter.service").Output()
+	return err == nil && strings.TrimSpace(string(out)) == "active"
+}
+
 // runSupervised raises the fd limit and walks the phases.
 func runSupervised() {
 	raiseFDLimit()
+
+	// A second `./wp-bruter` must not start a parallel sweep. When the service
+	// is already the runner, this invocation is treated as an upgrade: it
+	// installs and restarts, so only one supervisor survives.
+	holder, locked := acquireRunLock()
+	if !locked {
+		if serviceActive() {
+			logPrintf("service already active (pid %s) — installing and restarting\n", holder)
+		} else {
+			logPrintf("already running (pid %s) — see `wp-bruter status`\n", holder)
+			os.Exit(0)
+		}
+	}
 
 	sites, err := resolveList()
 	if err != nil {
@@ -130,6 +169,10 @@ func runSupervised() {
 	removeDone()
 
 	if installAsService(self, sites) {
+		return
+	}
+	if !locked {
+		logPrintf("another run is active (pid %s); exiting\n", holder)
 		return
 	}
 
